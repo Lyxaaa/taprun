@@ -48,6 +48,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
@@ -108,7 +109,7 @@ private fun LockedScreen() {
 @Composable
 private fun SetupScreen() {
     var label by rememberSaveable { mutableStateOf("") }
-    var pin by rememberSaveable { mutableStateOf("") }
+    var pin by remember { mutableStateOf("") }
     val status by NfcBus.status.collectAsState()
     DisposableEffect(Unit) { onDispose { NfcBus.cancel() } }
 
@@ -130,7 +131,13 @@ private fun SetupScreen() {
                 Text("• TapRun only talks to the servers you add. No accounts, no cloud, no analytics.")
             }
         }
-        if (status == NfcBus.Status.Idle) {
+        val failed = status as? NfcBus.Status.Failed
+        if (status == NfcBus.Status.Idle || failed?.retry == false) {
+            if (failed != null) {
+                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+                    Text(failed.message, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onErrorContainer)
+                }
+            }
             OutlinedTextField(
                 value = label, onValueChange = { label = it }, singleLine = true,
                 label = { Text("Key name (optional)") }, placeholder = { Text("e.g. YubiKey 5") },
@@ -140,7 +147,10 @@ private fun SetupScreen() {
                 value = pin, onValueChange = { pin = it }, singleLine = true,
                 label = { Text("Security key PIN (only if it has one)") },
                 visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password, autoCorrectEnabled = false,
+                    capitalization = KeyboardCapitalization.None,
+                ),
                 modifier = Modifier.fillMaxWidth(),
             )
             Button(
