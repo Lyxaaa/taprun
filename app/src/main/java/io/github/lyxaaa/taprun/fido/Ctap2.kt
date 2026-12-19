@@ -1,0 +1,257 @@
+package io.github.lyxaaa.taprun.fido
+
+import java.io.ByteArrayOutputStream
+import java.math.BigInteger
+import java.security.KeyFactory
+import java.security.KeyPairGenerator
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.security.interfaces.ECPublicKey
+import java.security.spec.ECGenParameterSpec
+import java.security.spec.ECPoint
+import java.security.spec.ECPublicKeySpec
+import javax.crypto.Cipher
+import javax.crypto.KeyAgreement
+import javax.crypto.Mac
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+class CtapException(val code: Int, message: String) : Exception(message) {
+    companion object {
+        const val NO_CREDENTIALS = 0x2E
+        const val PIN_INVALID = 0x31
+        const val PIN_REQUIRED = 0x36
+    }
+}
+
+/**
+ * The few CTAP2 operations TapRun needs, spoken to a FIDO2 security key over NFC (ISO 7816-4
+ * APDUs): authenticatorGetInfo, PIN/UV auth protocol 1 (key agreement + getPinToken),
+ * authenticatorMakeCredential and authenticatorGetAssertion with the `hmac-secret` extension.
+ *
+ * [transceive] sends one APDU and returns the response including the status word, e.g.
+ * `IsoDep::transceive`. Everything here blocks, so call it off the main thread.
+ */
+class Ctap2(private val transceive: (ByteArray) -> ByteArray) {
+
+    class Info(val versions: List<String>, val extensions: List<String>, val options: Map<String, Boolean>)
+
+    /** Result of an hmac-secret assertion. [credentialId] is null if the key omitted it (allowed for a one-entry allowList). */
+    class HmacResult(val credentialId: ByteArray?, val output: ByteArray)
+
+    private class Agreement(val platformKey: Map<Int, Any>, val shared: ByteArray)
+
+    fun select() {
+        val r = transceive(SELECT_FIDO)
+        if (sw(r) != 0x9000) throw CtapException(-1, "That NFC device isn't a FIDO2 security key.")
+    }
+
+    fun getInfo(): Info {
+        val m = command(CMD_GET_INFO, null)
+        @Suppress("UNCHECKED_CAST")
+        return Info(
+            versions = (m[1L] as? List<*>)?.filterIsInstance<String>() ?: emptyList(),
+            extensions = (m[2L] as? List<*>)?.filterIsInstance<String>() ?: emptyList(),
+            options = (m[4L] as? Map<*, *>)?.entries
+                ?.filter { it.key is String && it.value is Boolean }
+                ?.associate { it.key as String to it.value as Boolean } ?: emptyMap(),
+        )
+    }
+
+    /**
+     * Creates a non-discoverable ES256 credential with hmac-secret enabled and returns its ID.
+     * [pin] is needed when the key has a PIN and requires it for registration.
+     */
+    fun makeCredential(rpId: String, pin: String?): ByteArray {
+        val clientDataHash = random(32)
+        val params = mutableMapOf<Int, Any>(
+            1 to clientDataHash,
+            2 to mapOf("id" to rpId, "name" to "TapRun"),
+            3 to mapOf("id" to random(16), "name" to "taprun", "displayName" to "TapRun"),
+            4 to listOf(mapOf("alg" to -7, "type" to "public-key")),
+            6 to mapOf("hmac-secret" to true),
+        )
+        if (pin != null) {
+            val token = pinToken(keyAgreement(), pin)
+            params[8] = hmac(token, clientDataHash).copyOf(16)
+            params[9] = 1
+        }
+        val m = command(CMD_MAKE_CREDENTIAL, params)
+        val authData = m[2L] as? ByteArray ?: throw CtapException(-1, "Security key returned no authenticator data.")
+        // rpIdHash(32) flags(1) signCount(4) aaguid(16) credIdLen(2) credId ...
+        if (authData.size < 55 || authData[32].toInt() and FLAG_AT == 0) {
+            throw CtapException(-1, "Security key returned no credential.")
+        }
+        val len = ((authData[53].toInt() and 0xff) shl 8) or (authData[54].toInt() and 0xff)
+        if (authData.size < 55 + len) throw CtapException(-1, "Malformed credential data.")
+        return authData.copyOfRange(55, 55 + len)
+    }
+
+    /**
+     * Asks the key for HMAC-SHA-256(CredRandom, [salt]) for whichever of [credentialIds] it holds.
+     * No PIN/UV is used, so the output is stable for a given credential and salt.
+     */
+    fun hmacSecret(rpId: String, credentialIds: List<ByteArray>, salt: ByteArray): HmacResult {
+        require(salt.size == 32)
+        val a = keyAgreement()
+        val saltEnc = aes(Cipher.ENCRYPT_MODE, a.shared, salt)
+        val saltAuth = hmac(a.shared, saltEnc).copyOf(16)
+        val m = command(
+            CMD_GET_ASSERTION,
+            mapOf(
+                1 to rpId,
+                2 to random(32),
+                3 to credentialIds.map { mapOf("id" to it, "type" to "public-key") },
+                4 to mapOf("hmac-secret" to mapOf(1 to a.platformKey, 2 to saltEnc, 3 to saltAuth)),
+            ),
+        )
+        val credentialId = (m[1L] as? Map<*, *>)?.get("id") as? ByteArray
+        val authData = m[2L] as? ByteArray ?: throw CtapException(-1, "Security key returned no authenticator data.")
+        if (authData.size <= 37 || authData[32].toInt() and FLAG_ED == 0) {
+            throw CtapException(-1, "Security key returned no hmac-secret.")
+        }
+        val ext = Cbor.decode(authData, 37) as? Map<*, *>
+        val enc = ext?.get("hmac-secret") as? ByteArray ?: throw CtapException(-1, "Security key returned no hmac-secret.")
+        if (enc.size != 32) throw CtapException(-1, "Unexpected hmac-secret length.")
+        return HmacResult(credentialId, aes(Cipher.DECRYPT_MODE, a.shared, enc))
+    }
+
+    // --- PIN/UV auth protocol 1 -------------------------------------------------------------
+
+    private fun keyAgreement(): Agreement {
+        val m = command(CMD_CLIENT_PIN, mapOf(1 to 1, 2 to PIN_GET_KEY_AGREEMENT))
+        val cose = m[1L] as? Map<*, *> ?: throw CtapException(-1, "No key agreement key from security key.")
+        val x = cose[-2L] as? ByteArray ?: throw CtapException(-1, "Bad key agreement key.")
+        val y = cose[-3L] as? ByteArray ?: throw CtapException(-1, "Bad key agreement key.")
+
+        val kpg = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }
+        val kp = kpg.generateKeyPair()
+        val pub = kp.public as ECPublicKey
+        val peer = KeyFactory.getInstance("EC").generatePublic(
+            ECPublicKeySpec(ECPoint(BigInteger(1, x), BigInteger(1, y)), pub.params),
+        )
+        val z = KeyAgreement.getInstance("ECDH").run {
+            init(kp.private); doPhase(peer, true); generateSecret()
+        }
+        val platformKey = mapOf(
+            1 to 2, // kty: EC2
+            3 to -25, // alg: ECDH-ES+HKDF-256 (as CTAP2 requires)
+            -1 to 1, // crv: P-256
+            -2 to fixed32(pub.w.affineX),
+            -3 to fixed32(pub.w.affineY),
+        )
+        return Agreement(platformKey, sha256(fixed32(BigInteger(1, z))))
+    }
+
+    private fun pinToken(a: Agreement, pin: String): ByteArray {
+        val pinHash = sha256(pin.toByteArray(Charsets.UTF_8)).copyOf(16)
+        val m = command(
+            CMD_CLIENT_PIN,
+            mapOf(1 to 1, 2 to PIN_GET_TOKEN, 3 to a.platformKey, 6 to aes(Cipher.ENCRYPT_MODE, a.shared, pinHash)),
+        )
+        val enc = m[2L] as? ByteArray ?: throw CtapException(-1, "Security key returned no PIN token.")
+        return aes(Cipher.DECRYPT_MODE, a.shared, enc)
+    }
+
+    // --- Transport ---------------------------------------------------------------------------
+
+    private fun command(cmd: Int, params: Map<Int, Any?>?): Map<*, *> {
+        val data = byteArrayOf(cmd.toByte()) + (params?.let { Cbor.encode(it) } ?: ByteArray(0))
+        val resp = sendMsg(data)
+        if (resp.isEmpty()) throw CtapException(-1, "Empty response from security key.")
+        val status = resp[0].toInt() and 0xff
+        if (status != 0) throw CtapException(status, describe(status))
+        if (resp.size == 1) return emptyMap<Any, Any>()
+        return Cbor.decode(resp, 1) as? Map<*, *> ?: throw CtapException(-1, "Malformed response from security key.")
+    }
+
+    /** NFCCTAP_MSG with ISO 7816-4 short-APDU command chaining and GET RESPONSE for long replies. */
+    private fun sendMsg(data: ByteArray): ByteArray {
+        var off = 0
+        var r: ByteArray
+        while (true) {
+            val len = minOf(255, data.size - off)
+            val last = off + len >= data.size
+            val apdu = ByteArray(5 + len + if (last) 1 else 0) // trailing Le=0x00 on the last block
+            apdu[0] = if (last) 0x80.toByte() else 0x90.toByte()
+            apdu[1] = 0x10
+            apdu[4] = len.toByte()
+            System.arraycopy(data, off, apdu, 5, len)
+            r = transceive(apdu)
+            off += len
+            if (last) break
+            if (sw(r) != 0x9000) throw CtapException(-1, "Security key rejected a chained command (SW %04X).".format(sw(r)))
+        }
+        val out = ByteArrayOutputStream()
+        while (true) {
+            val s = sw(r)
+            if (r.size >= 2) out.write(r, 0, r.size - 2)
+            r = when {
+                s == 0x9000 -> return out.toByteArray()
+                s shr 8 == 0x61 -> transceive(byteArrayOf(0x00, 0xC0.toByte(), 0x00, 0x00, (s and 0xff).toByte()))
+                else -> throw CtapException(-1, "Security key error (SW %04X).".format(s))
+            }
+        }
+    }
+
+    private fun sw(r: ByteArray): Int =
+        if (r.size < 2) -1 else ((r[r.size - 2].toInt() and 0xff) shl 8) or (r[r.size - 1].toInt() and 0xff)
+
+    companion object {
+        private const val CMD_MAKE_CREDENTIAL = 0x01
+        private const val CMD_GET_ASSERTION = 0x02
+        private const val CMD_GET_INFO = 0x04
+        private const val CMD_CLIENT_PIN = 0x06
+        private const val PIN_GET_KEY_AGREEMENT = 0x02
+        private const val PIN_GET_TOKEN = 0x05
+        private const val FLAG_AT = 0x40
+        private const val FLAG_ED = 0x80
+
+        private val SELECT_FIDO = byteArrayOf(
+            0x00, 0xA4.toByte(), 0x04, 0x00, 0x08,
+            0xA0.toByte(), 0x00, 0x00, 0x06, 0x47, 0x2F, 0x00, 0x01, 0x00,
+        )
+
+        private val rng = SecureRandom()
+
+        fun random(n: Int) = ByteArray(n).also { rng.nextBytes(it) }
+
+        fun sha256(b: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(b)
+
+        fun hmac(key: ByteArray, data: ByteArray): ByteArray =
+            Mac.getInstance("HmacSHA256").run { init(SecretKeySpec(key, "HmacSHA256")); doFinal(data) }
+
+        private fun aes(mode: Int, key: ByteArray, data: ByteArray): ByteArray =
+            Cipher.getInstance("AES/CBC/NoPadding").run {
+                init(mode, SecretKeySpec(key, "AES"), IvParameterSpec(ByteArray(16)))
+                doFinal(data)
+            }
+
+        private fun fixed32(n: BigInteger): ByteArray {
+            val b = n.toByteArray()
+            return when {
+                b.size == 32 -> b
+                b.size > 32 -> b.copyOfRange(b.size - 32, b.size)
+                else -> ByteArray(32 - b.size) + b
+            }
+        }
+
+        fun describe(code: Int): String = when (code) {
+            0x01 -> "The security key didn't understand the command."
+            0x14 -> "Request too large for this security key."
+            0x26 -> "The security key doesn't support a required option."
+            0x27 -> "The security key refused the operation."
+            0x28 -> "The security key's storage is full."
+            CtapException.NO_CREDENTIALS -> "This security key isn't enrolled in TapRun."
+            0x2F -> "Timed out waiting for the security key."
+            CtapException.PIN_INVALID -> "Wrong PIN."
+            0x32 -> "The security key's PIN is blocked (too many wrong tries)."
+            0x34 -> "Too many wrong PINs — remove the key and try again."
+            0x35 -> "This security key has no PIN set; leave the PIN empty."
+            CtapException.PIN_REQUIRED -> "This security key needs its PIN for setup. Enter it and tap again."
+            0x37 -> "That PIN doesn't meet the key's policy."
+            0x38 -> "The PIN has expired on this key."
+            else -> "Security key error 0x%02X.".format(code)
+        }
+    }
+}
