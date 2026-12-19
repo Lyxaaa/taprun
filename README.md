@@ -47,8 +47,10 @@ unlocked**, or malware with root on the phone during that window.
 
    ```
    CN=TapRun
-   SHA-256: 68:9C:6F:54:1B:43:A2:F5:CA:81:3D:BD:0F:CF:D4:A5:B0:17:6D:A9:B8:60:9B:FA:60:B8:A2:43:0E:2F:63:A0
+   SHA-256: 4D:F9:2D:37:6D:96:40:81:83:08:62:53:B1:0D:4E:1A:20:00:64:69:88:E7:E3:B2:10:06:6B:31:AD:DC:84:7D
    ```
+
+   v0.1.0 was signed with an earlier, retired key: uninstall it before installing a later version.
 2. Open TapRun, name your key, enter its PIN if it has one, tap **Set up**, hold the key to the
    back of the phone.
 3. **Settings → Copy all public keys**, then append them to `~/.ssh/authorized_keys` for the user

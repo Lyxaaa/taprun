@@ -40,7 +40,7 @@ jobs:
           TAPRUN_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           TAPRUN_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           TAPRUN_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          RELEASE_CERT_SHA256: 689c6f541b43a2f5ca813dbd0fcfd4a5b0176da9b8609bfa60b8a2430e2f63a0
+          RELEASE_CERT_SHA256: 4df92d376d96408183086253b10d4e1a2000646988e7e3b210066b31addc847d
         run: |
           ./gradlew --no-daemon assembleRelease
           apk=$(ls app/build/outputs/apk/release/*.apk | head -1)
