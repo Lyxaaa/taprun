@@ -11,7 +11,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-class VaultException(message: String) : Exception(message)
+open class VaultException(message: String) : Exception(message)
+
+/** A PIN problem: the user has to change the input before trying again, so the tap isn't retried. */
+class PinException(message: String) : VaultException(message)
 
 /**
  * TapRun keeps **no secret on the phone**. Each enrolled security key holds a FIDO2 credential with
@@ -75,8 +78,7 @@ object Vault {
             }
             if (already) throw VaultException("This security key is already enrolled.")
         }
-        val usePin = pin?.takeIf { it.isNotEmpty() && info.options["clientPin"] == true }
-        val credentialId = ctap.makeCredential(RP_ID, usePin)
+        val credentialId = makeCredential(ctap, info, pin)
         val salt = existing?.salt ?: Ctap2.random(32)
         val result = ctap.hmacSecret(RP_ID, listOf(credentialId), salt)
         val newSeed = SshKey.seedFromHmacSecret(result.output).also { result.output.fill(0) }
@@ -89,6 +91,38 @@ object Vault {
             newSeed.fill(0)
         }
         publish()
+    }
+
+    /**
+     * Every wrong PIN uses up one of the key's few PIN tries (usually 8; at 0 the FIDO2 app must be
+     * reset, wiping its passkeys). So: skip the PIN whenever the key allows it (CTAP 2.1
+     * makeCredUvNotRqd, fine for a non-discoverable credential), check the tries left before using
+     * it, and make one attempt per tap.
+     */
+    private fun makeCredential(ctap: Ctap2, info: Ctap2.Info, pin: String?): ByteArray {
+        val hasPin = info.options["clientPin"] == true
+        if (!hasPin || info.options["makeCredUvNotRqd"] == true) {
+            try {
+                return ctap.makeCredential(RP_ID, null)
+            } catch (e: CtapException) {
+                if (!hasPin || e.code != CtapException.PIN_REQUIRED) throw e
+            }
+        }
+        if (pin.isNullOrEmpty()) throw PinException("This security key needs its PIN to set up TapRun. Enter it, then tap again.")
+        val left = ctap.pinRetries()
+        if (left <= 2) {
+            throw PinException(
+                "This key has only $left PIN ${if (left == 1) "try" else "tries"} left, so TapRun won't use the PIN. " +
+                    "Enter the correct PIN once on a computer (e.g. Yubico Authenticator), which resets the count, then try again.",
+            )
+        }
+        try {
+            return ctap.makeCredential(RP_ID, pin)
+        } catch (e: CtapException) {
+            if (e.code != CtapException.PIN_INVALID) throw e
+            val now = runCatching { ctap.pinRetries() }.getOrNull()
+            throw PinException("Wrong PIN." + (now?.let { " $it ${if (it == 1) "try" else "tries"} left before the key blocks its PIN." } ?: ""))
+        }
     }
 
     @Synchronized

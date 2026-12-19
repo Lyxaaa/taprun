@@ -41,6 +41,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -140,7 +141,7 @@ fun SettingsScreen(back: () -> Unit) {
 @Composable
 private fun AddKeyDialog(onDone: () -> Unit) {
     var label by rememberSaveable { mutableStateOf("") }
-    var pin by rememberSaveable { mutableStateOf("") }
+    var pin by remember { mutableStateOf("") }
     var started by rememberSaveable { mutableStateOf(false) }
     var success by remember { mutableStateOf(false) }
     val status by NfcBus.status.collectAsState()
@@ -152,12 +153,17 @@ private fun AddKeyDialog(onDone: () -> Unit) {
         title = { Text("Add a backup key") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (!started) {
+                val failed = status as? NfcBus.Status.Failed
+                if (!started || failed?.retry == false) {
+                    if (failed != null && started) Text(failed.message, color = MaterialTheme.colorScheme.error)
                     OutlinedTextField(label, { label = it }, label = { Text("Key name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(
                         pin, { pin = it }, label = { Text("PIN (only if it has one)") }, singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                        keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password, autoCorrectEnabled = false,
+                    capitalization = KeyboardCapitalization.None,
+                ),
                         modifier = Modifier.fillMaxWidth(),
                     )
                 } else if (status != NfcBus.Status.Idle) {
@@ -166,7 +172,7 @@ private fun AddKeyDialog(onDone: () -> Unit) {
             }
         },
         confirmButton = {
-            if (!started) {
+            if (!started || (status as? NfcBus.Status.Failed)?.retry == false) {
                 Button(onClick = {
                     started = true
                     NfcBus.request { ctap ->

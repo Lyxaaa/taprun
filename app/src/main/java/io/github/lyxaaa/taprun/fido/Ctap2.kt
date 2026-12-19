@@ -21,6 +21,9 @@ class CtapException(val code: Int, message: String) : Exception(message) {
         const val NO_CREDENTIALS = 0x2E
         const val PIN_INVALID = 0x31
         const val PIN_REQUIRED = 0x36
+
+        /** Errors about the PIN itself: retrying with the same input can only burn more PIN tries. */
+        fun isPinError(code: Int) = code in 0x31..0x38
     }
 }
 
@@ -116,6 +119,12 @@ class Ctap2(private val transceive: (ByteArray) -> ByteArray) {
         return HmacResult(credentialId, aes(Cipher.DECRYPT_MODE, a.shared, enc))
     }
 
+    /** PIN tries left before the key blocks its PIN (authenticatorClientPIN getPINRetries). Doesn't use one. */
+    fun pinRetries(): Int {
+        val m = command(CMD_CLIENT_PIN, mapOf(1 to 1, 2 to PIN_GET_RETRIES))
+        return (m[3L] as? Long)?.toInt() ?: throw CtapException(-1, "Security key didn't report its PIN retries.")
+    }
+
     // --- PIN/UV auth protocol 1 -------------------------------------------------------------
 
     private fun keyAgreement(): Agreement {
@@ -202,6 +211,7 @@ class Ctap2(private val transceive: (ByteArray) -> ByteArray) {
         private const val CMD_GET_ASSERTION = 0x02
         private const val CMD_GET_INFO = 0x04
         private const val CMD_CLIENT_PIN = 0x06
+        private const val PIN_GET_RETRIES = 0x01
         private const val PIN_GET_KEY_AGREEMENT = 0x02
         private const val PIN_GET_TOKEN = 0x05
         private const val FLAG_AT = 0x40

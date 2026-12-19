@@ -31,6 +31,8 @@ private class FakeAuthenticator(private val pin: String? = null, private val max
     private val agreementKey = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
     private val creds = mutableMapOf<String, ByteArray>() // credId hex -> CredRandom
     private val pinToken = Ctap2.random(32)
+    var retries = 8
+    private var wrongThisBoot = 0
     private val chained = ByteArrayOutputStream()
     private var pending = ByteArray(0)
     var apdus = 0
@@ -80,6 +82,7 @@ private class FakeAuthenticator(private val pin: String? = null, private val max
         return when (req[0].toInt()) {
             0x04 -> ok(mapOf(1 to listOf("FIDO_2_0"), 2 to listOf("hmac-secret"), 3 to ByteArray(16), 4 to mapOf("clientPin" to (pin != null))))
             0x06 -> when ((p[2L] as Long).toInt()) {
+                1 -> ok(mapOf(3 to retries))
                 2 -> {
                     val pub = agreementKey.public as ECPublicKey
                     ok(mapOf(1 to mapOf(1 to 2, 3 to -25, -1 to 1, -2 to coord(pub.w.affineX), -3 to coord(pub.w.affineY))))
@@ -88,8 +91,15 @@ private class FakeAuthenticator(private val pin: String? = null, private val max
                     val s = shared(p[3L] as Map<*, *>)
                     val hash = aes(Cipher.DECRYPT_MODE, s, p[6L] as ByteArray)
                     if (pin == null) err(0x35)
-                    else if (!hash.contentEquals(Ctap2.sha256(pin.toByteArray()).copyOf(16))) err(CtapException.PIN_INVALID)
-                    else ok(mapOf(2 to aes(Cipher.ENCRYPT_MODE, s, pinToken)))
+                    else if (retries == 0) err(0x32)
+                    else if (wrongThisBoot >= 3) err(0x34)
+                    else if (!hash.contentEquals(Ctap2.sha256(pin.toByteArray()).copyOf(16))) {
+                        retries--; wrongThisBoot++
+                        err(if (retries == 0) 0x32 else if (wrongThisBoot >= 3) 0x34 else CtapException.PIN_INVALID)
+                    } else {
+                        retries = 8; wrongThisBoot = 0
+                        ok(mapOf(2 to aes(Cipher.ENCRYPT_MODE, s, pinToken)))
+                    }
                 }
                 else -> err(0x01)
             }
@@ -181,6 +191,17 @@ class Ctap2Test {
         assertEquals(true, ctap.getInfo().options["clientPin"])
         try { ctap.makeCredential(rp, null); fail() } catch (e: CtapException) { assertEquals(CtapException.PIN_REQUIRED, e.code) }
         try { ctap.makeCredential(rp, "000000"); fail() } catch (e: CtapException) { assertEquals(CtapException.PIN_INVALID, e.code) }
+        val key = FakeAuthenticator(pin = "123456")
+        val c2 = Ctap2(key::transceive)
+        assertEquals(8, c2.pinRetries())
+        try { c2.makeCredential(rp, "000000"); fail() } catch (e: CtapException) { assertEquals(CtapException.PIN_INVALID, e.code) }
+        assertEquals(7, c2.pinRetries())
+        c2.makeCredential(rp, "123456")
+        assertEquals(8, c2.pinRetries()) // a correct PIN resets the count
+        repeat(2) { try { c2.makeCredential(rp, "0000"); fail() } catch (_: CtapException) {} }
+        try { c2.makeCredential(rp, "0000"); fail() } catch (e: CtapException) {
+            assertEquals(0x34, e.code); assertTrue(CtapException.isPinError(e.code))
+        }
         val cred = ctap.makeCredential(rp, "123456")
         // Unlocking never needs the PIN.
         assertEquals(32, ctap.hmacSecret(rp, listOf(cred), Ctap2.random(32)).output.size)
