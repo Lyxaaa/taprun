@@ -114,10 +114,10 @@ class Ctap2(
      * Asks the key for HMAC-SHA-256(CredRandom, [salt]) for whichever of [credentialIds] it holds.
      * No PIN/UV is used, so the output is stable for a given credential and salt.
      */
-    fun hmacSecret(rpId: String, credentialIds: List<ByteArray>, salt: ByteArray): HmacResult {
+    fun hmacSecret(rpId: String, credentialIds: List<ByteArray>, salt: ByteArray, up: Boolean = true): HmacResult {
         require(salt.size == 32)
         try {
-            return hmacAssertion(keyAgreement(protocol), rpId, credentialIds, salt)
+            return hmacAssertion(keyAgreement(protocol), rpId, credentialIds, salt, up)
         } catch (e: CtapException) {
             if (e.code == CtapException.NO_CREDENTIALS || e.code < 0) throw e
             probe(rpId, credentialIds, salt)
@@ -134,6 +134,15 @@ class Ctap2(
             command(CMD_GET_ASSERTION, mapOf(1 to rpId, 2 to random(32), 3 to credentialIds.map { mapOf("id" to it, "type" to "public-key") }))
         }
         val other = if (protocol == 2) 1 else 2
+        trace += "probe: plain assertion, up=false"
+        runCatching {
+            command(
+                CMD_GET_ASSERTION,
+                mapOf(1 to rpId, 2 to random(32), 3 to credentialIds.map { mapOf("id" to it, "type" to "public-key") }, 5 to mapOf("up" to false)),
+            )
+        }
+        trace += "probe: hmac-secret, up=false"
+        runCatching { hmacAssertion(keyAgreement(protocol), rpId, credentialIds, salt, up = false) }
         trace += "probe: hmac-secret with PIN protocol $other"
         runCatching { hmacAssertion(keyAgreement(other), rpId, credentialIds, salt) }
         trace += "probe: hmac-secret, protocol $protocol, other APDU framing"
@@ -142,20 +151,21 @@ class Ctap2(
         useExtended = !useExtended
     }
 
-    private fun hmacAssertion(a: Agreement, rpId: String, credentialIds: List<ByteArray>, salt: ByteArray): HmacResult {
+    private fun hmacAssertion(a: Agreement, rpId: String, credentialIds: List<ByteArray>, salt: ByteArray, up: Boolean = true): HmacResult {
         val saltEnc = encrypt(a, salt)
         val saltAuth = authenticate(a.protocol, a.shared, saltEnc)
         val input = mutableMapOf<Int, Any>(1 to a.platformKey, 2 to saltEnc, 3 to saltAuth)
         if (a.protocol != 1) input[4] = a.protocol
-        val m = command(
-            CMD_GET_ASSERTION,
-            mapOf(
-                1 to rpId,
-                2 to random(32),
-                3 to credentialIds.map { mapOf("id" to it, "type" to "public-key") },
-                4 to mapOf("hmac-secret" to input),
-            ),
+        val params = mutableMapOf<Int, Any>(
+            1 to rpId,
+            2 to random(32),
+            3 to credentialIds.map { mapOf("id" to it, "type" to "public-key") },
+            4 to mapOf("hmac-secret" to input),
         )
+        // up=false: no fresh user presence. Used right after makeCredential in the same tap, which some
+        // keys (YubiKey fw 5.8 over NFC) won't approve twice.
+        if (!up) params[5] = mapOf("up" to false)
+        val m = command(CMD_GET_ASSERTION, params)
         val credentialId = (m[1L] as? Map<*, *>)?.get("id") as? ByteArray
         val authData = m[2L] as? ByteArray ?: throw CtapException(-1, "Security key returned no authenticator data.")
         if (authData.size <= 37 || authData[32].toInt() and FLAG_ED == 0) {
@@ -240,7 +250,7 @@ class Ctap2(
         val status = resp[0].toInt() and 0xff
         val name = when (cmd) {
             CMD_MAKE_CREDENTIAL -> "makeCredential"
-            CMD_GET_ASSERTION -> "getAssertion"
+            CMD_GET_ASSERTION -> "getAssertion" + if ((params?.get(5) as? Map<*, *>)?.get("up") == false) "(up=false)" else ""
             CMD_GET_INFO -> "getInfo"
             CMD_CLIENT_PIN -> "clientPin(p${params?.get(1)}, sub ${params?.get(2)})"
             else -> "cmd $cmd"

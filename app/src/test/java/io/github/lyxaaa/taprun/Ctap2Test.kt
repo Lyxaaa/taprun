@@ -42,6 +42,7 @@ private class FakeAuthenticator(
     private var pending = ByteArray(0)
     var apdus = 0
     var extendedSeen = 0
+    var lastUp: Boolean? = null
 
     fun transceive(apdu: ByteArray): ByteArray {
         apdus++
@@ -159,6 +160,7 @@ private class FakeAuthenticator(
                 ok(mapOf(1 to "none", 2 to authData, 3 to emptyMap<String, Any>()))
             }
             0x02 -> {
+                lastUp = (p[5L] as? Map<*, *>)?.get("up") as? Boolean ?: true
                 val allow = (p[3L] as List<*>).map { (it as Map<*, *>)["id"] as ByteArray }
                 val id = allow.firstOrNull { hex(it) in creds } ?: return err(CtapException.NO_CREDENTIALS)
                 val ext = (p[4L] as Map<*, *>)["hmac-secret"] as Map<*, *>
@@ -284,5 +286,19 @@ class Ctap2Test {
         assertArrayEquals(short, ext.hmacSecret(rp, ids, salt).output)
         assertEquals(1, key.extendedSeen)
         assertTrue(ext.trace.any { it.startsWith("getAssertion") && it.contains("extended") })
+    }
+
+    @Test
+    fun hmacSecretWithoutUserPresence() {
+        val key = FakeAuthenticator(protocols = listOf(2, 1))
+        val ctap = Ctap2(key::transceive)
+        val cred = ctap.makeCredential(rp, null)
+        val salt = Ctap2.random(32)
+        val a = ctap.hmacSecret(rp, listOf(cred), salt, up = false).output
+        assertEquals(false, key.lastUp)
+        assertTrue(ctap.trace.any { it.startsWith("getAssertion(up=false)") })
+        val b = ctap.hmacSecret(rp, listOf(cred), salt).output
+        assertEquals(true, key.lastUp)
+        assertArrayEquals(a, b) // the SSH key doesn't depend on up
     }
 }
