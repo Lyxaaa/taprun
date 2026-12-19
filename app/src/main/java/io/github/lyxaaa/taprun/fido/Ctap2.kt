@@ -35,7 +35,11 @@ class CtapException(val code: Int, message: String) : Exception(message) {
  * [transceive] sends one APDU and returns the response including the status word, e.g.
  * `IsoDep::transceive`. Everything here blocks, so call it off the main thread.
  */
-class Ctap2(private val transceive: (ByteArray) -> ByteArray) {
+class Ctap2(
+    private val transceive: (ByteArray) -> ByteArray,
+    /** Largest APDU the reader takes if it supports extended-length APDUs (IsoDep), else 0: short APDUs only. */
+    private val maxExtendedApdu: Int = 0,
+) {
 
     class Info(
         val versions: List<String>,
@@ -112,7 +116,33 @@ class Ctap2(private val transceive: (ByteArray) -> ByteArray) {
      */
     fun hmacSecret(rpId: String, credentialIds: List<ByteArray>, salt: ByteArray): HmacResult {
         require(salt.size == 32)
-        val a = keyAgreement()
+        try {
+            return hmacAssertion(keyAgreement(protocol), rpId, credentialIds, salt)
+        } catch (e: CtapException) {
+            if (e.code == CtapException.NO_CREDENTIALS || e.code < 0) throw e
+            probe(rpId, credentialIds, salt)
+            throw e
+        }
+    }
+
+    /** After a failed hmac-secret assertion: safe checks (no PIN) so "Copy details" shows which part the key rejects. */
+    private fun probe(rpId: String, credentialIds: List<ByteArray>, salt: ByteArray) {
+        trace += "probe: PIN retries"
+        runCatching { trace += "  retries=${pinRetries()}" }
+        trace += "probe: plain assertion (no extension)"
+        runCatching {
+            command(CMD_GET_ASSERTION, mapOf(1 to rpId, 2 to random(32), 3 to credentialIds.map { mapOf("id" to it, "type" to "public-key") }))
+        }
+        val other = if (protocol == 2) 1 else 2
+        trace += "probe: hmac-secret with PIN protocol $other"
+        runCatching { hmacAssertion(keyAgreement(other), rpId, credentialIds, salt) }
+        trace += "probe: hmac-secret, protocol $protocol, other APDU framing"
+        useExtended = !useExtended
+        runCatching { hmacAssertion(keyAgreement(protocol), rpId, credentialIds, salt) }
+        useExtended = !useExtended
+    }
+
+    private fun hmacAssertion(a: Agreement, rpId: String, credentialIds: List<ByteArray>, salt: ByteArray): HmacResult {
         val saltEnc = encrypt(a, salt)
         val saltAuth = authenticate(a.protocol, a.shared, saltEnc)
         val input = mutableMapOf<Int, Any>(1 to a.platformKey, 2 to saltEnc, 3 to saltAuth)
@@ -146,8 +176,7 @@ class Ctap2(private val transceive: (ByteArray) -> ByteArray) {
 
     // --- PIN/UV auth protocols 1 and 2 (CTAP 2.1 section 6.5.6 / 6.5.7) ---------------------
 
-    private fun keyAgreement(): Agreement {
-        val protocol = protocol
+    private fun keyAgreement(protocol: Int = this.protocol): Agreement {
         val m = command(CMD_CLIENT_PIN, mapOf(1 to protocol, 2 to PIN_GET_KEY_AGREEMENT))
         val cose = m[1L] as? Map<*, *> ?: throw CtapException(-1, "No key agreement key from security key.")
         val x = cose[-2L] as? ByteArray ?: throw CtapException(-1, "Bad key agreement key.")
@@ -205,7 +234,8 @@ class Ctap2(private val transceive: (ByteArray) -> ByteArray) {
 
     private fun command(cmd: Int, params: Map<Int, Any?>?): Map<*, *> {
         val data = byteArrayOf(cmd.toByte()) + (params?.let { Cbor.encode(it) } ?: ByteArray(0))
-        val resp = sendMsg(data)
+        val framing = if (useExtended && data.size > 255 && data.size + 9 <= maxExtendedApdu) "extended" else "short"
+        val resp = if (framing == "extended") sendExtended(data) else sendMsg(data)
         if (resp.isEmpty()) throw CtapException(-1, "Empty response from security key.")
         val status = resp[0].toInt() and 0xff
         val name = when (cmd) {
@@ -215,10 +245,20 @@ class Ctap2(private val transceive: (ByteArray) -> ByteArray) {
             CMD_CLIENT_PIN -> "clientPin(p${params?.get(1)}, sub ${params?.get(2)})"
             else -> "cmd $cmd"
         }
-        trace += "$name -> " + if (status == 0) "ok" else "0x%02X".format(status)
+        trace += "$name [${data.size} B, $framing] -> " + if (status == 0) "ok" else "0x%02X".format(status)
         if (status != 0) throw CtapException(status, describe(status))
         if (resp.size == 1) return emptyMap<Any, Any>()
         return Cbor.decode(resp, 1) as? Map<*, *> ?: throw CtapException(-1, "Malformed response from security key.")
+    }
+
+    /** Messages over 255 bytes go as one extended-length APDU when the reader supports it, instead of chaining. */
+    private var useExtended = true
+
+    /** NFCCTAP_MSG as one extended-length APDU (Lc 3 bytes, Le 2 bytes). */
+    private fun sendExtended(data: ByteArray): ByteArray {
+        val apdu = byteArrayOf(0x80.toByte(), 0x10, 0x00, 0x00, 0x00, (data.size shr 8).toByte(), data.size.toByte()) +
+            data + byteArrayOf(0x00, 0x00)
+        return collect(transceive(apdu))
     }
 
     /** NFCCTAP_MSG with ISO 7816-4 short-APDU command chaining and GET RESPONSE for long replies. */
@@ -238,6 +278,12 @@ class Ctap2(private val transceive: (ByteArray) -> ByteArray) {
             if (last) break
             if (sw(r) != 0x9000) throw CtapException(-1, "Security key rejected a chained command (SW %04X).".format(sw(r)))
         }
+        return collect(r)
+    }
+
+    /** Reads the reply, following 61xx with GET RESPONSE. */
+    private fun collect(first: ByteArray): ByteArray {
+        var r = first
         val out = ByteArrayOutputStream()
         while (true) {
             val s = sw(r)

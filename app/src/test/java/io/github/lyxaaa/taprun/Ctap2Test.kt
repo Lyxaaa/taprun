@@ -41,6 +41,7 @@ private class FakeAuthenticator(
     private val chained = ByteArrayOutputStream()
     private var pending = ByteArray(0)
     var apdus = 0
+    var extendedSeen = 0
 
     fun transceive(apdu: ByteArray): ByteArray {
         apdus++
@@ -48,8 +49,15 @@ private class FakeAuthenticator(
         if (ins == 0xA4) return "FIDO_2_0".toByteArray() + OK
         if (ins == 0xC0) return nextChunk()
         val cla = apdu[0].toInt() and 0xff
-        val lc = apdu[4].toInt() and 0xff
-        chained.write(apdu, 5, lc)
+        if (apdu[4].toInt() == 0 && apdu.size > 7) { // extended length: 00 Lc-hi Lc-lo data Le(2)
+            extendedSeen++
+            val lc = ((apdu[5].toInt() and 0xff) shl 8) or (apdu[6].toInt() and 0xff)
+            assertEquals(7 + lc + 2, apdu.size)
+            chained.write(apdu, 7, lc)
+        } else {
+            val lc = apdu[4].toInt() and 0xff
+            chained.write(apdu, 5, lc)
+        }
         if (cla == 0x90) return OK
         val req = chained.toByteArray().also { chained.reset() }
         pending = handle(req)
@@ -262,5 +270,19 @@ class Ctap2Test {
         // Same credential, same salt: the hmac-secret (so the SSH key) doesn't depend on the protocol.
         assertArrayEquals(v1, Ctap2(key::transceive).hmacSecret(rp, listOf(cred), salt).output)
         assertTrue(c2.trace.any { it.startsWith("clientPin(p2") })
+    }
+
+    @Test
+    fun longMessagesUseExtendedApdusWhenSupported() {
+        val key = FakeAuthenticator(protocols = listOf(2, 1))
+        val salt = Ctap2.random(32)
+        val cred = Ctap2(key::transceive).makeCredential(rp, null)
+        val ids = listOf(cred, Ctap2.random(120), Ctap2.random(120)) // > 255 bytes: chained or extended
+        val short = Ctap2(key::transceive).hmacSecret(rp, ids, salt).output
+        assertEquals(0, key.extendedSeen)
+        val ext = Ctap2(key::transceive, maxExtendedApdu = 1024)
+        assertArrayEquals(short, ext.hmacSecret(rp, ids, salt).output)
+        assertEquals(1, key.extendedSeen)
+        assertTrue(ext.trace.any { it.startsWith("getAssertion") && it.contains("extended") })
     }
 }
