@@ -78,9 +78,39 @@ object Vault {
             }
             if (already) throw VaultException("This security key is already enrolled.")
         }
-        val credentialId = makeCredential(ctap, info, pin)
         val salt = existing?.salt ?: Ctap2.random(32)
-        val result = ctap.hmacSecret(RP_ID, listOf(credentialId), salt)
+        var credentialId: ByteArray? = null
+        var result: Ctap2.HmacResult? = null
+        pending?.let { id ->
+            // Second tap of a two-tap setup: finish with the credential made on the first tap.
+            try {
+                result = ctap.hmacSecret(RP_ID, listOf(id), salt)
+                credentialId = id
+            } catch (e: CtapException) {
+                if (e.code != CtapException.NO_CREDENTIALS) throw e
+                // A different key than on the first tap: start over with this one.
+            }
+            pending = null
+        }
+        if (result == null) {
+            val id = makeCredential(ctap, info, pin)
+            try {
+                // Presence was just shown for makeCredential in this same tap.
+                result = ctap.hmacSecret(RP_ID, listOf(id), salt, up = false)
+                credentialId = id
+            } catch (e: CtapException) {
+                if (e.code == CtapException.NO_CREDENTIALS) throw e
+                pending = id
+                throw VaultException("Almost done: take the key away from the phone, then tap it again to finish setup.")
+            }
+        }
+        finishEnroll(existing, label, credentialId!!, salt, result!!)
+    }
+
+    /** A credential made on a first tap whose hmac-secret the key wouldn't give in that same tap. */
+    @Volatile private var pending: ByteArray? = null
+
+    private fun finishEnroll(existing: Data?, label: String, credentialId: ByteArray, salt: ByteArray, result: Ctap2.HmacResult) {
         val newSeed = SshKey.seedFromHmacSecret(result.output).also { result.output.fill(0) }
         val n = (existing?.keys?.size ?: 0) + 1
         val key = Key(label.trim().ifEmpty { "Security key $n" }, credentialId, SshKey.publicKey(newSeed), System.currentTimeMillis())
