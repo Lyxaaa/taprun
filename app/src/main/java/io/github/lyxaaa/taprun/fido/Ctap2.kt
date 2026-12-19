@@ -37,12 +37,24 @@ class CtapException(val code: Int, message: String) : Exception(message) {
  */
 class Ctap2(private val transceive: (ByteArray) -> ByteArray) {
 
-    class Info(val versions: List<String>, val extensions: List<String>, val options: Map<String, Boolean>)
+    class Info(
+        val versions: List<String>,
+        val extensions: List<String>,
+        val options: Map<String, Boolean>,
+        val pinProtocols: List<Int> = emptyList(),
+    )
+
+    /** What the key answered, step by step, for "Copy details". Never holds a PIN, token or key material. */
+    val trace = mutableListOf<String>()
 
     /** Result of an hmac-secret assertion. [credentialId] is null if the key omitted it (allowed for a one-entry allowList). */
     class HmacResult(val credentialId: ByteArray?, val output: ByteArray)
 
-    private class Agreement(val platformKey: Map<Int, Any>, val shared: ByteArray)
+    /** [shared]: protocol 1 = SHA-256(Z) (32 bytes); protocol 2 = HMAC key || AES key (64 bytes). */
+    private class Agreement(val protocol: Int, val platformKey: Map<Int, Any>, val shared: ByteArray)
+
+    /** PIN/UV auth protocol: 2 when the key offers it (CTAP 2.1, what browsers use), else 1. */
+    private val protocol: Int by lazy { if (2 in getInfo().pinProtocols) 2 else 1 }
 
     fun select() {
         val r = transceive(SELECT_FIDO)
@@ -51,14 +63,17 @@ class Ctap2(private val transceive: (ByteArray) -> ByteArray) {
 
     fun getInfo(): Info {
         val m = command(CMD_GET_INFO, null)
-        @Suppress("UNCHECKED_CAST")
-        return Info(
+        val info = Info(
             versions = (m[1L] as? List<*>)?.filterIsInstance<String>() ?: emptyList(),
             extensions = (m[2L] as? List<*>)?.filterIsInstance<String>() ?: emptyList(),
             options = (m[4L] as? Map<*, *>)?.entries
                 ?.filter { it.key is String && it.value is Boolean }
                 ?.associate { it.key as String to it.value as Boolean } ?: emptyMap(),
+            pinProtocols = (m[6L] as? List<*>)?.filterIsInstance<Long>()?.map { it.toInt() } ?: emptyList(),
         )
+        trace += "info: versions=${info.versions} ext=${info.extensions} options=${info.options} " +
+            "pinProtocols=${info.pinProtocols} fw=${m[14L]} aaguid=${(m[3L] as? ByteArray)?.let { hex(it) }}"
+        return info
     }
 
     /**
@@ -75,9 +90,10 @@ class Ctap2(private val transceive: (ByteArray) -> ByteArray) {
             6 to mapOf("hmac-secret" to true),
         )
         if (pin != null) {
-            val token = pinToken(keyAgreement(), pin)
-            params[8] = hmac(token, clientDataHash).copyOf(16)
-            params[9] = 1
+            val a = keyAgreement()
+            val token = pinToken(a, pin)
+            params[8] = authenticate(a.protocol, token, clientDataHash)
+            params[9] = a.protocol
         }
         val m = command(CMD_MAKE_CREDENTIAL, params)
         val authData = m[2L] as? ByteArray ?: throw CtapException(-1, "Security key returned no authenticator data.")
@@ -97,15 +113,17 @@ class Ctap2(private val transceive: (ByteArray) -> ByteArray) {
     fun hmacSecret(rpId: String, credentialIds: List<ByteArray>, salt: ByteArray): HmacResult {
         require(salt.size == 32)
         val a = keyAgreement()
-        val saltEnc = aes(Cipher.ENCRYPT_MODE, a.shared, salt)
-        val saltAuth = hmac(a.shared, saltEnc).copyOf(16)
+        val saltEnc = encrypt(a, salt)
+        val saltAuth = authenticate(a.protocol, a.shared, saltEnc)
+        val input = mutableMapOf<Int, Any>(1 to a.platformKey, 2 to saltEnc, 3 to saltAuth)
+        if (a.protocol != 1) input[4] = a.protocol
         val m = command(
             CMD_GET_ASSERTION,
             mapOf(
                 1 to rpId,
                 2 to random(32),
                 3 to credentialIds.map { mapOf("id" to it, "type" to "public-key") },
-                4 to mapOf("hmac-secret" to mapOf(1 to a.platformKey, 2 to saltEnc, 3 to saltAuth)),
+                4 to mapOf("hmac-secret" to input),
             ),
         )
         val credentialId = (m[1L] as? Map<*, *>)?.get("id") as? ByteArray
@@ -115,20 +133,22 @@ class Ctap2(private val transceive: (ByteArray) -> ByteArray) {
         }
         val ext = Cbor.decode(authData, 37) as? Map<*, *>
         val enc = ext?.get("hmac-secret") as? ByteArray ?: throw CtapException(-1, "Security key returned no hmac-secret.")
-        if (enc.size != 32) throw CtapException(-1, "Unexpected hmac-secret length.")
-        return HmacResult(credentialId, aes(Cipher.DECRYPT_MODE, a.shared, enc))
+        val out = decrypt(a, enc)
+        if (out.size != 32) throw CtapException(-1, "Unexpected hmac-secret length.")
+        return HmacResult(credentialId, out)
     }
 
     /** PIN tries left before the key blocks its PIN (authenticatorClientPIN getPINRetries). Doesn't use one. */
     fun pinRetries(): Int {
-        val m = command(CMD_CLIENT_PIN, mapOf(1 to 1, 2 to PIN_GET_RETRIES))
+        val m = command(CMD_CLIENT_PIN, mapOf(1 to protocol, 2 to PIN_GET_RETRIES))
         return (m[3L] as? Long)?.toInt() ?: throw CtapException(-1, "Security key didn't report its PIN retries.")
     }
 
-    // --- PIN/UV auth protocol 1 -------------------------------------------------------------
+    // --- PIN/UV auth protocols 1 and 2 (CTAP 2.1 section 6.5.6 / 6.5.7) ---------------------
 
     private fun keyAgreement(): Agreement {
-        val m = command(CMD_CLIENT_PIN, mapOf(1 to 1, 2 to PIN_GET_KEY_AGREEMENT))
+        val protocol = protocol
+        val m = command(CMD_CLIENT_PIN, mapOf(1 to protocol, 2 to PIN_GET_KEY_AGREEMENT))
         val cose = m[1L] as? Map<*, *> ?: throw CtapException(-1, "No key agreement key from security key.")
         val x = cose[-2L] as? ByteArray ?: throw CtapException(-1, "Bad key agreement key.")
         val y = cose[-3L] as? ByteArray ?: throw CtapException(-1, "Bad key agreement key.")
@@ -149,17 +169,36 @@ class Ctap2(private val transceive: (ByteArray) -> ByteArray) {
             -2 to fixed32(pub.w.affineX),
             -3 to fixed32(pub.w.affineY),
         )
-        return Agreement(platformKey, sha256(fixed32(BigInteger(1, z))))
+        val zx = fixed32(BigInteger(1, z))
+        val shared = if (protocol == 1) sha256(zx) else hkdf(zx, "CTAP2 HMAC key") + hkdf(zx, "CTAP2 AES key")
+        zx.fill(0)
+        return Agreement(protocol, platformKey, shared)
     }
+
+    private fun encrypt(a: Agreement, data: ByteArray): ByteArray =
+        if (a.protocol == 1) {
+            aes(Cipher.ENCRYPT_MODE, a.shared, data, ByteArray(16))
+        } else {
+            val iv = random(16)
+            iv + aes(Cipher.ENCRYPT_MODE, a.shared.copyOfRange(32, 64), data, iv)
+        }
+
+    private fun decrypt(a: Agreement, data: ByteArray): ByteArray =
+        if (a.protocol == 1) {
+            aes(Cipher.DECRYPT_MODE, a.shared, data, ByteArray(16))
+        } else {
+            if (data.size < 32) throw CtapException(-1, "Encrypted reply too short.")
+            aes(Cipher.DECRYPT_MODE, a.shared.copyOfRange(32, 64), data.copyOfRange(16, data.size), data.copyOf(16))
+        }
 
     private fun pinToken(a: Agreement, pin: String): ByteArray {
         val pinHash = sha256(pin.toByteArray(Charsets.UTF_8)).copyOf(16)
         val m = command(
             CMD_CLIENT_PIN,
-            mapOf(1 to 1, 2 to PIN_GET_TOKEN, 3 to a.platformKey, 6 to aes(Cipher.ENCRYPT_MODE, a.shared, pinHash)),
+            mapOf(1 to a.protocol, 2 to PIN_GET_TOKEN, 3 to a.platformKey, 6 to encrypt(a, pinHash)),
         )
         val enc = m[2L] as? ByteArray ?: throw CtapException(-1, "Security key returned no PIN token.")
-        return aes(Cipher.DECRYPT_MODE, a.shared, enc)
+        return decrypt(a, enc)
     }
 
     // --- Transport ---------------------------------------------------------------------------
@@ -169,6 +208,14 @@ class Ctap2(private val transceive: (ByteArray) -> ByteArray) {
         val resp = sendMsg(data)
         if (resp.isEmpty()) throw CtapException(-1, "Empty response from security key.")
         val status = resp[0].toInt() and 0xff
+        val name = when (cmd) {
+            CMD_MAKE_CREDENTIAL -> "makeCredential"
+            CMD_GET_ASSERTION -> "getAssertion"
+            CMD_GET_INFO -> "getInfo"
+            CMD_CLIENT_PIN -> "clientPin(p${params?.get(1)}, sub ${params?.get(2)})"
+            else -> "cmd $cmd"
+        }
+        trace += "$name -> " + if (status == 0) "ok" else "0x%02X".format(status)
         if (status != 0) throw CtapException(status, describe(status))
         if (resp.size == 1) return emptyMap<Any, Any>()
         return Cbor.decode(resp, 1) as? Map<*, *> ?: throw CtapException(-1, "Malformed response from security key.")
@@ -231,11 +278,23 @@ class Ctap2(private val transceive: (ByteArray) -> ByteArray) {
         fun hmac(key: ByteArray, data: ByteArray): ByteArray =
             Mac.getInstance("HmacSHA256").run { init(SecretKeySpec(key, "HmacSHA256")); doFinal(data) }
 
-        private fun aes(mode: Int, key: ByteArray, data: ByteArray): ByteArray =
+        private fun aes(mode: Int, key: ByteArray, data: ByteArray, iv: ByteArray): ByteArray =
             Cipher.getInstance("AES/CBC/NoPadding").run {
-                init(mode, SecretKeySpec(key, "AES"), IvParameterSpec(ByteArray(16)))
+                init(mode, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
                 doFinal(data)
             }
+
+        /** Protocol 1: first 16 bytes of HMAC(key, msg). Protocol 2: full HMAC with the first 32 bytes of key. */
+        private fun authenticate(protocol: Int, key: ByteArray, msg: ByteArray): ByteArray =
+            if (protocol == 1) hmac(key, msg).copyOf(16) else hmac(key.copyOf(32), msg)
+
+        /** HKDF-SHA-256 with a 32-byte zero salt and 32 bytes of output, as PIN protocol 2 uses it. */
+        fun hkdf(ikm: ByteArray, info: String): ByteArray {
+            val prk = hmac(ByteArray(32), ikm)
+            return hmac(prk, info.toByteArray(Charsets.US_ASCII) + byteArrayOf(1))
+        }
+
+        private fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
 
         private fun fixed32(n: BigInteger): ByteArray {
             val b = n.toByteArray()

@@ -47,7 +47,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -133,11 +135,7 @@ private fun SetupScreen() {
         }
         val failed = status as? NfcBus.Status.Failed
         if (status == NfcBus.Status.Idle || failed?.retry == false) {
-            if (failed != null) {
-                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
-                    Text(failed.message, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onErrorContainer)
-                }
-            }
+            if (failed != null) FailureCard(failed, retryHint = false)
             OutlinedTextField(
                 value = label, onValueChange = { label = it }, singleLine = true,
                 label = { Text("Key name (optional)") }, placeholder = { Text("e.g. YubiKey 5") },
@@ -201,14 +199,24 @@ fun KeyPrompt(idleText: String) {
                     },
                     style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center,
                 )
-                if (s is NfcBus.Status.Failed) {
-                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
-                        Text(
-                            s.message + "\nTap again to retry.",
-                            Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onErrorContainer, textAlign = TextAlign.Center,
-                        )
-                    }
-                }
+                if (s is NfcBus.Status.Failed) FailureCard(s, retryHint = s.retry)
+            }
+        }
+    }
+}
+
+/** A security-key error, with "Copy details" so the exact exchange can be reported. */
+@Composable
+fun FailureCard(failed: NfcBus.Status.Failed, retryHint: Boolean) {
+    val clipboard = LocalClipboardManager.current
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+        Column(Modifier.padding(16.dp).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                failed.message + if (retryHint) "\nTap again to retry." else "",
+                color = MaterialTheme.colorScheme.onErrorContainer, textAlign = TextAlign.Center,
+            )
+            if (failed.details.isNotEmpty()) {
+                TextButton(onClick = { clipboard.setText(AnnotatedString(failed.details)) }) { Text("Copy details") }
             }
         }
     }
