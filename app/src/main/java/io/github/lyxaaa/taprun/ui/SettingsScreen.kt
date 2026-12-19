@@ -155,7 +155,7 @@ private fun AddKeyDialog(onDone: () -> Unit) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 val failed = status as? NfcBus.Status.Failed
                 if (!started || failed?.retry == false) {
-                    if (failed != null && started) Text(failed.message, color = MaterialTheme.colorScheme.error)
+                    if (failed != null && started) FailureCard(failed, retryHint = false)
                     OutlinedTextField(label, { label = it }, label = { Text("Key name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(
                         pin, { pin = it }, label = { Text("PIN (only if it has one)") }, singleLine = true,

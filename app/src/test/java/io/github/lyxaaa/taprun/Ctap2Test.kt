@@ -20,6 +20,7 @@ import java.security.spec.ECPoint
 import java.security.spec.ECPublicKeySpec
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
+import javax.crypto.Mac
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
@@ -27,7 +28,11 @@ import javax.crypto.spec.SecretKeySpec
  * A software CTAP2.0 authenticator speaking NFC APDUs, following the spec independently of the
  * client: PIN protocol 1, hmac-secret, short-APDU chaining in, 61xx/GET RESPONSE out.
  */
-private class FakeAuthenticator(private val pin: String? = null, private val maxResponse: Int = 64) {
+private class FakeAuthenticator(
+    private val pin: String? = null,
+    private val maxResponse: Int = 64,
+    var protocols: List<Int> = listOf(1),
+) {
     private val agreementKey = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
     private val creds = mutableMapOf<String, ByteArray>() // credId hex -> CredRandom
     private val pinToken = Ctap2.random(32)
@@ -63,13 +68,38 @@ private class FakeAuthenticator(private val pin: String? = null, private val max
     private fun err(code: Int) = byteArrayOf(code.toByte())
     private fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
 
-    private fun shared(cose: Map<*, *>): ByteArray {
+    /** CTAP 2.1 6.5.6/6.5.7: protocol 1 = SHA-256(Z); protocol 2 = HKDF(Z, "CTAP2 HMAC key") || HKDF(Z, "CTAP2 AES key"). */
+    private fun shared(protocol: Int, cose: Map<*, *>): ByteArray {
+        require(protocol in protocols) { "client used unsupported protocol $protocol" }
+        val z = rawZ(cose)
+        if (protocol == 1) return Ctap2.sha256(z)
+        fun hkdf(info: String): ByteArray {
+            val prk = Mac.getInstance("HmacSHA256").run { init(SecretKeySpec(ByteArray(32), "HmacSHA256")); doFinal(z) }
+            return Mac.getInstance("HmacSHA256").run { init(SecretKeySpec(prk, "HmacSHA256")); doFinal(info.toByteArray() + byteArrayOf(1)) }
+        }
+        return hkdf("CTAP2 HMAC key") + hkdf("CTAP2 AES key")
+    }
+
+    private fun enc(protocol: Int, key: ByteArray, data: ByteArray): ByteArray =
+        if (protocol == 1) aes(Cipher.ENCRYPT_MODE, key, data)
+        else { val iv = Ctap2.random(16); iv + aesIv(Cipher.ENCRYPT_MODE, key.copyOfRange(32, 64), iv, data) }
+
+    private fun dec(protocol: Int, key: ByteArray, data: ByteArray): ByteArray =
+        if (protocol == 1) aes(Cipher.DECRYPT_MODE, key, data)
+        else aesIv(Cipher.DECRYPT_MODE, key.copyOfRange(32, 64), data.copyOf(16), data.copyOfRange(16, data.size))
+
+    private fun auth(protocol: Int, key: ByteArray, msg: ByteArray): ByteArray =
+        if (protocol == 1) Ctap2.hmac(key, msg).copyOf(16) else Ctap2.hmac(key.copyOf(32), msg)
+
+    private fun aesIv(mode: Int, key: ByteArray, iv: ByteArray, data: ByteArray) =
+        Cipher.getInstance("AES/CBC/NoPadding").run { init(mode, SecretKeySpec(key, "AES"), IvParameterSpec(iv)); doFinal(data) }
+
+    private fun rawZ(cose: Map<*, *>): ByteArray {
         val pub = agreementKey.public as ECPublicKey
         val peer = KeyFactory.getInstance("EC").generatePublic(
             ECPublicKeySpec(ECPoint(BigInteger(1, cose[-2L] as ByteArray), BigInteger(1, cose[-3L] as ByteArray)), pub.params),
         )
-        val z = KeyAgreement.getInstance("ECDH").run { init(agreementKey.private); doPhase(peer, true); generateSecret() }
-        return Ctap2.sha256(z)
+        return KeyAgreement.getInstance("ECDH").run { init(agreementKey.private); doPhase(peer, true); generateSecret() }
     }
 
     private fun aes(mode: Int, key: ByteArray, data: ByteArray) =
@@ -80,7 +110,7 @@ private class FakeAuthenticator(private val pin: String? = null, private val max
     private fun handle(req: ByteArray): ByteArray {
         val p = if (req.size > 1) Cbor.decode(req, 1) as Map<*, *> else emptyMap<Any, Any>()
         return when (req[0].toInt()) {
-            0x04 -> ok(mapOf(1 to listOf("FIDO_2_0"), 2 to listOf("hmac-secret"), 3 to ByteArray(16), 4 to mapOf("clientPin" to (pin != null))))
+            0x04 -> ok(mapOf(1 to listOf("FIDO_2_0"), 2 to listOf("hmac-secret"), 3 to ByteArray(16), 4 to mapOf("clientPin" to (pin != null)), 6 to protocols))
             0x06 -> when ((p[2L] as Long).toInt()) {
                 1 -> ok(mapOf(3 to retries))
                 2 -> {
@@ -88,8 +118,9 @@ private class FakeAuthenticator(private val pin: String? = null, private val max
                     ok(mapOf(1 to mapOf(1 to 2, 3 to -25, -1 to 1, -2 to coord(pub.w.affineX), -3 to coord(pub.w.affineY))))
                 }
                 5 -> {
-                    val s = shared(p[3L] as Map<*, *>)
-                    val hash = aes(Cipher.DECRYPT_MODE, s, p[6L] as ByteArray)
+                    val proto = (p[1L] as Long).toInt()
+                    val s = shared(proto, p[3L] as Map<*, *>)
+                    val hash = dec(proto, s, p[6L] as ByteArray)
                     if (pin == null) err(0x35)
                     else if (retries == 0) err(0x32)
                     else if (wrongThisBoot >= 3) err(0x34)
@@ -98,7 +129,7 @@ private class FakeAuthenticator(private val pin: String? = null, private val max
                         err(if (retries == 0) 0x32 else if (wrongThisBoot >= 3) 0x34 else CtapException.PIN_INVALID)
                     } else {
                         retries = 8; wrongThisBoot = 0
-                        ok(mapOf(2 to aes(Cipher.ENCRYPT_MODE, s, pinToken)))
+                        ok(mapOf(2 to enc(proto, s, pinToken)))
                     }
                 }
                 else -> err(0x01)
@@ -107,7 +138,8 @@ private class FakeAuthenticator(private val pin: String? = null, private val max
                 val cdh = p[1L] as ByteArray
                 if (pin != null) {
                     val auth = p[8L] as? ByteArray ?: return err(CtapException.PIN_REQUIRED)
-                    if (!auth.contentEquals(Ctap2.hmac(pinToken, cdh).copyOf(16))) return err(0x33)
+                    val proto = (p[9L] as Long).toInt()
+                    if (!auth.contentEquals(auth(proto, pinToken, cdh))) return err(0x33)
                 }
                 assertEquals(true, (p[6L] as Map<*, *>)["hmac-secret"])
                 val credId = Ctap2.random(70)
@@ -122,13 +154,14 @@ private class FakeAuthenticator(private val pin: String? = null, private val max
                 val allow = (p[3L] as List<*>).map { (it as Map<*, *>)["id"] as ByteArray }
                 val id = allow.firstOrNull { hex(it) in creds } ?: return err(CtapException.NO_CREDENTIALS)
                 val ext = (p[4L] as Map<*, *>)["hmac-secret"] as Map<*, *>
-                val s = shared(ext[1L] as Map<*, *>)
+                val proto = (ext[4L] as? Long)?.toInt() ?: 1
+                val s = shared(proto, ext[1L] as Map<*, *>)
                 val saltEnc = ext[2L] as ByteArray
-                if (!(ext[3L] as ByteArray).contentEquals(Ctap2.hmac(s, saltEnc).copyOf(16))) return err(0x2D)
-                val salt = aes(Cipher.DECRYPT_MODE, s, saltEnc)
+                if (!(ext[3L] as ByteArray).contentEquals(auth(proto, s, saltEnc))) return err(0x2D)
+                val salt = dec(proto, s, saltEnc)
                 val out = Ctap2.hmac(creds.getValue(hex(id)), salt)
                 val rpHash = Ctap2.sha256((p[1L] as String).toByteArray())
-                val authData = rpHash + byteArrayOf(0x81.toByte()) + ByteArray(4) + Cbor.encode(mapOf("hmac-secret" to aes(Cipher.ENCRYPT_MODE, s, out)))
+                val authData = rpHash + byteArrayOf(0x81.toByte()) + ByteArray(4) + Cbor.encode(mapOf("hmac-secret" to enc(proto, s, out)))
                 val m = mutableMapOf<Int, Any>(2 to authData, 3 to ByteArray(70))
                 if (allow.size > 1) m[1] = mapOf("id" to id, "type" to "public-key")
                 ok(m)
@@ -205,5 +238,29 @@ class Ctap2Test {
         val cred = ctap.makeCredential(rp, "123456")
         // Unlocking never needs the PIN.
         assertEquals(32, ctap.hmacSecret(rp, listOf(cred), Ctap2.random(32)).output.size)
+    }
+
+    @Test
+    fun hkdfMatchesRfc5869() {
+        // RFC 5869 test case 3 (empty salt = 32 zero bytes, empty info): first 32 bytes of OKM.
+        val okm = Ctap2.hkdf(ByteArray(22) { 0x0b }, "")
+        assertEquals("8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d", okm.joinToString("") { "%02x".format(it) })
+    }
+
+    @Test
+    fun pinProtocol2() {
+        val key = FakeAuthenticator(pin = "abc123XY", protocols = listOf(1))
+        val cred = Ctap2(key::transceive).makeCredential(rp, "abc123XY")
+        val salt = Ctap2.random(32)
+        val v1 = Ctap2(key::transceive).hmacSecret(rp, listOf(cred), salt).output
+
+        key.protocols = listOf(2) // a CTAP 2.1 key that only speaks protocol 2
+        val c2 = Ctap2(key::transceive)
+        try { c2.makeCredential(rp, "abc123xy"); fail() } catch (e: CtapException) { assertEquals(CtapException.PIN_INVALID, e.code) }
+        assertEquals(7, c2.pinRetries())
+        c2.makeCredential(rp, "abc123XY")
+        // Same credential, same salt: the hmac-secret (so the SSH key) doesn't depend on the protocol.
+        assertArrayEquals(v1, Ctap2(key::transceive).hmacSecret(rp, listOf(cred), salt).output)
+        assertTrue(c2.trace.any { it.startsWith("clientPin(p2") })
     }
 }

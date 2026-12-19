@@ -16,7 +16,7 @@ object NfcBus {
         data object Waiting : Status
         data object Working : Status
         /** [retry]: still waiting for another tap. False when the input must change first (PIN errors). */
-        data class Failed(val message: String, val retry: Boolean = true) : Status
+        data class Failed(val message: String, val retry: Boolean = true, val details: String = "") : Status
     }
 
     private val _status = MutableStateFlow<Status>(Status.Idle)
@@ -35,6 +35,14 @@ object NfcBus {
         _status.value = Status.Idle
     }
 
+    /** For "Copy details": app version, the key's answers step by step, and the error. No secrets. */
+    private fun details(ctap: Ctap2?, e: Exception): String = buildString {
+        appendLine("TapRun ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}), Android ${android.os.Build.VERSION.RELEASE}, ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
+        ctap?.trace?.forEach { appendLine(it) }
+        append("error: ${e.javaClass.simpleName}: ${e.message}")
+        if (e is CtapException) append(" (code 0x%02X)".format(e.code))
+    }
+
     /** Called on the NFC binder thread by reader mode. */
     fun onTag(tag: Tag, onSuccess: () -> Unit) {
         val work = task ?: return
@@ -44,22 +52,27 @@ object NfcBus {
             return
         }
         _status.value = Status.Working
+        var ctap: Ctap2? = null
         try {
             iso.connect()
             iso.timeout = 15_000
-            val ctap = Ctap2 { apdu -> iso.transceive(apdu) }
-            ctap.select()
-            work(ctap)
+            val c = Ctap2 { apdu -> iso.transceive(apdu) }
+            ctap = c
+            c.select()
+            work(c)
             if (task === work) task = null
             _status.value = Status.Idle
             onSuccess()
         } catch (e: TagLostException) {
-            _status.value = Status.Failed("Lost contact with the key. Hold it still against the phone until it buzzes.")
+            _status.value = Status.Failed(
+                "Lost contact with the key. Hold it still against the phone until it buzzes.",
+                details = details(ctap, e),
+            )
         } catch (e: Exception) {
             // Never resend a PIN on the next tap: each wrong one burns one of the key's few tries.
             val pinProblem = e is PinException || (e is CtapException && CtapException.isPinError(e.code))
             if (pinProblem && task === work) task = null
-            _status.value = Status.Failed(e.message ?: e.javaClass.simpleName, retry = !pinProblem)
+            _status.value = Status.Failed(e.message ?: e.javaClass.simpleName, retry = !pinProblem, details = details(ctap, e))
         } finally {
             runCatching { iso.close() }
         }
