@@ -41,12 +41,12 @@ Workflow: an AI coding agent writes the script, the owner copies it and runs it 
    container (e.g. alpine + openssh, `PermitRootLogin prohibit-password`, that key in
    `/root/.ssh/authorized_keys`, bash installed). Re-run with `TAPRUN_TEST_SSH` set, on the same
    docker network.
-3. **Signing key**: generate a release keystore with `keytool` (CN=TapRun, no personal info, RSA 4096,
+3. ~~**Signing key**~~ **done** (cert SHA-256 in README; CI refuses to release an APK not signed with it): generate a release keystore with `keytool` (CN=TapRun, no personal info, RSA 4096,
    validity 10000 days). Set repo secrets `KEYSTORE_B64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`
    with `gh secret set`. Give the owner the keystore + password to keep in their password manager (losing
    it means users must uninstall to update). Don't leave it on the CT afterwards. Put the cert SHA-256
    in the README so people can verify.
-4. Merge to `main`, tag `v0.1.0`. CI attaches `taprun.apk` + `.sha256` to the release.
+4. ~~Merge to `main`~~ **done**, tag `v0.1.0`. CI attaches `taprun.apk` + `.sha256` to the release.
 5. **Owner's on-device test** (they must do this, needs the phone + key): install the APK, set up,
    add a host card and one `pct exec` card, put the public key in the target user's
    `authorized_keys` (the owner does that themselves),

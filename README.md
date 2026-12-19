@@ -42,7 +42,13 @@ unlocked**, or malware with root on the phone during that window.
 
 ## Setup
 
-1. Install the APK from [Releases](../../releases) (check `taprun.apk.sha256`).
+1. Install the APK from [Releases](../../releases) (check `taprun.apk.sha256`). Release APKs are
+   signed with this certificate (`apksigner verify --print-certs taprun.apk`):
+
+   ```
+   CN=TapRun
+   SHA-256: 68:9C:6F:54:1B:43:A2:F5:CA:81:3D:BD:0F:CF:D4:A5:B0:17:6D:A9:B8:60:9B:FA:60:B8:A2:43:0E:2F:63:A0
+   ```
 2. Open TapRun, name your key, enter its PIN if it has one, tap **Set up**, hold the key to the
    back of the phone.
 3. **Settings → Copy all public keys**, then append them to `~/.ssh/authorized_keys` for the user
